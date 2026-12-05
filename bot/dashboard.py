@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import ccxt
 import pandas as pd
 import streamlit as st
@@ -60,6 +61,17 @@ api_key = st.sidebar.text_input("Futures API Key", value=default_key, type="pass
 api_secret = st.sidebar.text_input("Futures Secret Key", value=default_secret, type="password").strip()
 
 st.sidebar.caption("Get free Futures Demo/Testnet keys at testnet.binancefuture.com")
+st.sidebar.divider()
+
+st.sidebar.header("⏱️ Live Auto-Refresh")
+auto_refresh = st.sidebar.toggle("Auto-Refresh & Scan Live", value=True)
+refresh_sec = st.sidebar.selectbox(
+    "Refresh Interval (Seconds)",
+    options=[15, 30, 60, 120],
+    index=1,
+    disabled=not auto_refresh,
+)
+
 st.sidebar.divider()
 
 st.sidebar.header("📲 Telegram Alerts")
@@ -150,17 +162,23 @@ tab_scanner, tab_positions, tab_logs = st.tabs(
 
 # TAB 1: LIVE AI SCANNER
 with tab_scanner:
-    st.subheader("Multi-Coin Hybrid AI Signal Scanner")
-    if st.button("🔄 Run AI Market Scan Now", type="primary"):
+    header_col1, header_col2 = st.columns([3, 1])
+    with header_col1:
+        st.subheader("Multi-Coin Hybrid AI Signal Scanner")
+    with header_col2:
+        manual_scan = st.button("🔄 Scan Now", type="primary", use_container_width=True)
+
+    if auto_refresh or manual_scan:
         with st.spinner("Scanning BTC (1H), BNB (1H), ETH (15M), SUI (15M)..."):
             try:
                 scanner = MultiCoinScanner()
                 df_signals = scanner.scan_all_coins()
                 st.dataframe(df_signals, use_container_width=True)
+                st.caption(f"Last updated: {time.strftime('%Y-%m-%d %H:%M:%S')} | Auto-Refresh: {'ON (' + str(refresh_sec) + 's)' if auto_refresh else 'OFF'}")
             except Exception as e:
                 st.error(f"Scanner Error: {e}")
     else:
-        st.info("Click **Run AI Market Scan Now** to evaluate live probabilities and 10-point filter scores.")
+        st.info("Turn on **Auto-Refresh & Scan Live** in the sidebar or click **Scan Now**.")
 
 # TAB 2: ACTIVE POSITIONS
 with tab_positions:
@@ -215,3 +233,8 @@ with tab_logs:
             st.error(f"Error reading trade_logs.csv: {e}")
     else:
         st.info("No trades executed yet (trade_logs.csv will appear automatically after the first trade).")
+
+# --- AUTO-REFRESH LOOP ---
+if auto_refresh:
+    time.sleep(refresh_sec)
+    st.rerun()

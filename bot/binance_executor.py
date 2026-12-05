@@ -5,7 +5,8 @@ import ccxt
 from datetime import datetime, timezone
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(os.path.join(os.path.dirname(__file__), '.env'), override=True)
+load_dotenv(override=True)
 
 
 class BinanceFuturesExecutor:
@@ -15,12 +16,29 @@ class BinanceFuturesExecutor:
         self.max_daily_loss_pct = max_daily_loss_pct
         self.state_file = os.path.join(os.path.dirname(__file__), 'active_positions.json')
 
-        api_key = os.getenv('BINANCE_TESTNET_API_KEY') if testnet else os.getenv('BINANCE_API_KEY')
-        api_secret = os.getenv('BINANCE_TESTNET_SECRET') if testnet else os.getenv('BINANCE_SECRET')
+        if testnet:
+            api_key = (
+                os.getenv('BINANCE_TESTNET_API_KEY')
+                or os.getenv('BINANCE_API_KEY')
+                or os.getenv('API_KEY')
+            )
+            api_secret = (
+                os.getenv('BINANCE_TESTNET_SECRET')
+                or os.getenv('BINANCE_SECRET_KEY')
+                or os.getenv('BINANCE_API_SECRET')
+                or os.getenv('BINANCE_SECRET')
+            )
+        else:
+            api_key = os.getenv('BINANCE_API_KEY') or os.getenv('API_KEY')
+            api_secret = (
+                os.getenv('BINANCE_SECRET_KEY')
+                or os.getenv('BINANCE_API_SECRET')
+                or os.getenv('BINANCE_SECRET')
+            )
 
         self.exchange = ccxt.binanceusdm({
-            'apiKey': api_key or '',
-            'secret': api_secret or '',
+            'apiKey': (api_key or '').strip(),
+            'secret': (api_secret or '').strip(),
             'enableRateLimit': True,
             'options': {
                 'defaultType': 'future',
@@ -29,7 +47,12 @@ class BinanceFuturesExecutor:
         })
 
         if self.testnet:
-            self.exchange.set_sandbox_mode(True)
+            if hasattr(self.exchange, 'enable_demo_trading'):
+                self.exchange.enable_demo_trading(True)
+            else:
+                self.exchange.urls['api']['fapiPublic'] = 'https://demo-fapi.binance.com/fapi/v1'
+                self.exchange.urls['api']['fapiPrivate'] = 'https://demo-fapi.binance.com/fapi/v1'
+                self.exchange.urls['api']['fapiPrivateV2'] = 'https://demo-fapi.binance.com/fapi/v2'
 
         self.markets_loaded = False
         self.daily_start_balance = None
@@ -43,8 +66,14 @@ class BinanceFuturesExecutor:
     def get_usdt_balance(self) -> float:
         try:
             bal = self.exchange.fetch_balance()
-            free_usdt = float(bal.get('USDT', {}).get('free', 0.0))
-            total_usdt = float(bal.get('USDT', {}).get('total', free_usdt))
+            free_usdt = float(bal.get('USDT', {}).get('free', 0.0) or 0.0)
+            total_usdt = float(bal.get('USDT', {}).get('total', free_usdt) or 0.0)
+            if total_usdt == 0.0 and 'info' in bal and 'assets' in bal['info']:
+                for asset in bal['info']['assets']:
+                    if asset.get('asset') == 'USDT':
+                        total_usdt = float(asset.get('walletBalance', 0.0) or 0.0)
+                        free_usdt = float(asset.get('availableBalance', 0.0) or 0.0)
+                        break
             return total_usdt if total_usdt > 0 else free_usdt
         except Exception as e:
             print(f"[EXECUTOR ERROR] Failed to fetch USDT balance: {e}")
