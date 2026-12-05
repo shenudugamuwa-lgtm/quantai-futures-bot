@@ -1,138 +1,237 @@
+import os
+import time
 import ccxt
+import joblib
 import pandas as pd
+import numpy as np
 from concurrent.futures import ThreadPoolExecutor
-from xgboost import XGBClassifier
-from ai_brain import AIBrain
+from brains.btc_brain import BTCBrain
+from brains.bnb_brain import BNBBrain
+from brains.alt_brains import ETHBrain, SUIBrain
+from order_flow import OrderFlowEngine
+
+# Hybrid Daily-Active Portfolio: BTC/BNB on 1H + ETH/SUI on 15M
+PROVEN_COINS = ['BTC/USDT', 'BNB/USDT', 'ETH/USDT', 'SUI/USDT']
+DEFAULT_COINS = PROVEN_COINS
+
+# Dedicated public market-data client (no auth/testnet restrictions)
+_PUBLIC_FEED = ccxt.binance({
+    'enableRateLimit': True,
+    'timeout': 15000,
+    'options': {'defaultType': 'future'}
+})
+
+
+def _safe_fetch_ohlcv(exchange, symbol, timeframe, limit=400, retries=3):
+    for attempt in range(retries):
+        try:
+            bars = _PUBLIC_FEED.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+            if bars and len(bars) > 50:
+                return bars
+        except Exception as e:
+            if attempt == retries - 1:
+                print(f"[DATA FEED ERROR] {symbol} ({timeframe}): {e}")
+            time.sleep(1.0 * (attempt + 1))
+    return []
+
+
+def _compute_4h_trend(df: pd.DataFrame) -> pd.DataFrame:
+    df_tmp = df.set_index('timestamp').sort_index()
+    df_4h = df_tmp.resample('4h').agg({
+        'open': 'first',
+        'high': 'max',
+        'low': 'min',
+        'close': 'last',
+        'volume': 'sum'
+    }).dropna().reset_index()
+
+    df_4h['ema_20_4h'] = df_4h['close'].ewm(span=20, adjust=False).mean()
+    df_4h['ema_50_4h'] = df_4h['close'].ewm(span=50, adjust=False).mean()
+    df_4h['htf_bull'] = ((df_4h['close'] > df_4h['ema_50_4h']) & (df_4h['ema_20_4h'] > df_4h['ema_50_4h'])).astype(int)
+    df_4h['htf_bear'] = ((df_4h['close'] < df_4h['ema_50_4h']) & (df_4h['ema_20_4h'] < df_4h['ema_50_4h'])).astype(int)
+    return df_4h[['timestamp', 'htf_bull', 'htf_bear']]
+
 
 class MultiCoinScanner:
     def __init__(self, symbols=None, timeframe='1h'):
-        self.symbols = symbols or [
-            'BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT', 
-            'XRP/USDT', 'ADA/USDT'
-        ]
-        self.timeframe = timeframe
-        self.exchange = ccxt.binance()
-        self.brain = AIBrain('BTC/USDT', timeframe)
+        self.symbols = [s for s in (symbols or DEFAULT_COINS) if s in PROVEN_COINS] or PROVEN_COINS
+        self.brains = {
+            'BTC/USDT': BTCBrain(timeframe='1h'),
+            'BNB/USDT': BNBBrain(timeframe='1h'),
+            'ETH/USDT': ETHBrain(timeframe='15m'),
+            'SUI/USDT': SUIBrain(timeframe='15m'),
+        }
         self.models = {}
         self.thresholds = {}
-        self.train_all_models()
+        self.of_engine = OrderFlowEngine()
+        self.is_trained = False
 
-    def _train_single_coin(self, symbol):
-        brain = AIBrain(symbol, self.timeframe)
-        df = brain.fetch_historical_data(total_candles=2500)
-        df = brain.engineer_features(df)
-        df = df.iloc[:-6].dropna().reset_index(drop=True)
-
-        feature_cols = brain.get_feature_columns()
-        model = XGBClassifier(
-            n_estimators=200, learning_rate=0.025, max_depth=3,
-            subsample=0.8, colsample_bytree=0.8, random_state=42, eval_metric='logloss'
-        )
-        model.fit(df[feature_cols], df['target'])
-
-        probs = model.predict_proba(df[feature_cols])[:, 1] * 100
-        avg_p = probs.mean()
-        buy_th = max(45.0, avg_p + 5.0)
-        short_th = min(35.0, avg_p - 5.0)
-        return symbol, model, (buy_th, short_th)
+    def _load_single_frozen_brain(self, symbol: str):
+        brain = self.brains[symbol]
+        if not os.path.exists(brain.model_path):
+            brain.save_live_model(total_candles=2400)
+        bundle = joblib.load(brain.model_path)
+        brain.config.update(bundle['config'])
+        if 'timeframe' in bundle:
+            brain.timeframe = bundle['timeframe']
+        return symbol, bundle['model'], (float(bundle['buy_th']), float(bundle['short_th']))
 
     def train_all_models(self):
-        print(f"\n[PORTFOLIO ENGINE] Training V6 AI Models for {len(self.symbols)} Coins in Parallel...")
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            results = executor.map(self._train_single_coin, self.symbols)
-            for symbol, model, th in results:
-                self.models[symbol] = model
-                self.thresholds[symbol] = th
-        print("[PORTFOLIO ENGINE] All Multi-Coin AI Models Ready!\n")
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(self._load_single_frozen_brain, self.symbols))
+        for sym, model, th in results:
+            self.models[sym] = model
+            self.thresholds[sym] = th
+        self.is_trained = True
 
-    def _scan_single_coin(self, symbol, macro):
-        try:
-            bars = self.exchange.fetch_ohlcv(symbol, timeframe=self.timeframe, limit=250)
-            df = pd.DataFrame(bars, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
-            df = self.brain.engineer_features(df)
-            
-            ticker = self.exchange.fetch_ticker(symbol)
-            price = float(ticker['last'])
-            
-            latest = df.iloc[-1:].copy()
-            feature_cols = self.brain.get_feature_columns()
-            up_prob = float(self.models[symbol].predict_proba(latest[feature_cols])[0][1] * 100)
-            
-            row = latest.iloc[0]
-            buy_th, short_th = self.thresholds[symbol]
-            has_vol = row['rvol'] > 0.85
+    def _scan_single_coin(self, symbol: str, btc_ret_1h: float):
+        brain = self.brains[symbol]
+        cfg = brain.config
+        tf = brain.timeframe
+        tier_map = {
+            'BTC/USDT': '1H Core Swing (66.7%)',
+            'BNB/USDT': '1H Core Swing (100.0%)',
+            'ETH/USDT': '15M Daily Active (63.6%)',
+            'SUI/USDT': '15M Daily Active (80.0%)',
+        }
+        tier_label = tier_map.get(symbol, f'{tf.upper()} Core')
 
-            long_checks = [
-                up_prob > buy_th,
-                price > row['ema_50'],
-                row['adx'] > 18,
-                row['rsi'] < 68,
-                has_vol,
-                row['ewo'] > 0,
-                macro['allow_long']
-            ]
-            short_checks = [
-                up_prob < short_th,
-                price < row['ema_50'],
-                row['adx'] > 18,
-                row['rsi'] > 32,
-                has_vol,
-                row['ewo'] < 0,
-                macro['allow_short']
-            ]
-
-            long_score = sum(long_checks)
-            short_score = sum(short_checks)
-
-            if long_score == 7:
-                signal = "🟢 STRONG BUY (7/7)"
-            elif short_score == 7:
-                signal = "🔴 STRONG SELL (7/7)"
-            elif long_score >= 5:
-                signal = f"🟡 WATCH LONG ({long_score}/7)"
-            elif short_score >= 5:
-                signal = f"🟠 WATCH SHORT ({short_score}/7)"
-            else:
-                signal = "⚪ WAITING"
-
-            atr = float(row['atr'])
+        fetch_limit = 500 if tf == '15m' else 300
+        bars = _safe_fetch_ohlcv(brain.exchange, symbol, tf, limit=fetch_limit)
+        if not bars:
             return {
-                'Coin': symbol,
-                'Live Price ($)': round(price, 4),
-                'AI Up-Prob (%)': round(up_prob, 2),
-                'RSI': round(float(row['rsi']), 1),
-                'RVOL': f"{row['rvol']:.2f}x",
-                'LONG Score': f"{long_score} / 7",
-                'SHORT Score': f"{short_score} / 7",
-                'Signal Status': signal,
-                'Suggested SL': round(price - 1.5 * atr, 4) if long_score >= short_score else round(price + 1.5 * atr, 4),
-                'Suggested TP': round(price + 2.2 * atr, 4) if long_score >= short_score else round(price - 2.2 * atr, 4),
-                '_raw_price': price,
-                '_raw_atr': atr,
-                '_long_score': long_score,
-                '_short_score': short_score,
-                '_df': df
-            }
-        except Exception as e:
-            return {
-                'Coin': symbol, 'Live Price ($)': 0, 'AI Up-Prob (%)': 0,
-                'RSI': 0, 'RVOL': '0x', 'LONG Score': '0 / 7', 'SHORT Score': '0 / 7',
-                'Signal Status': f"Error: {str(e)[:20]}", 'Suggested SL': 0, 'Suggested TP': 0,
-                '_raw_price': 0, '_raw_atr': 0, '_long_score': 0, '_short_score': 0, '_df': None
+                'Coin': symbol, 'Tier': tier_label, 'Live Price ($)': 0.0,
+                'AI Up-Prob (%)': 0.0, 'Pattern (1H)': '⏳ Retrying...',
+                '4H Trend': 'NEUTRAL', 'Order Flow (OBI/CVD)': 'N/A',
+                'RSI': 50.0, 'RVOL': '0.00x', 'LONG Score': '0 / 10',
+                'SHORT Score': '0 / 10', 'Signal': 'WAIT',
+                '_raw_price': 0.0, '_atr': 0.0, '_sl': 0.0, '_tp': 0.0,
+                '_long_score': 0, '_short_score': 0, '_up_prob': 0.0,
+                '_adx': 0.0, '_htf_trend': 'NEUTRAL', '_obi': 0.0,
+                '_cvd_delta': 0.0, '_pattern_label': f'{tf.upper()} Brain', '_tier_cfg': cfg
             }
 
-    def scan_market(self, macro):
-        with ThreadPoolExecutor(max_workers=6) as executor:
-            futures = [executor.submit(self._scan_single_coin, sym, macro) for sym in self.symbols]
-            results = [f.result() for f in futures]
-        return pd.DataFrame(results)
-    def fetch_latest_df(self, symbol, limit=80):
+        df = pd.DataFrame(bars, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+        df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
+
+        df_4h = _compute_4h_trend(df)
+        df = brain.engineer_features(df)
+        df = pd.merge_asof(
+            df.sort_values('timestamp'),
+            df_4h.sort_values('timestamp'),
+            on='timestamp',
+            direction='backward'
+        )
+        df['htf_bull'] = df['htf_bull'].fillna(0)
+        df['htf_bear'] = df['htf_bear'].fillna(0)
+
+        latest = df.iloc[-1].copy()
+        feature_cols = brain.get_feature_columns()
+        X_live = df[feature_cols].iloc[-1:]
+
+        up_prob = float(self.models[symbol].predict_proba(X_live)[0][1] * 100)
+        buy_th, short_th = self.thresholds[symbol]
+        latest['up_prob'] = up_prob
+        latest['buy_th'] = buy_th
+        latest['short_th'] = short_th
+
+        htf_trend = "BULLISH" if latest['htf_bull'] == 1 else ("BEARISH" if latest['htf_bear'] == 1 else "NEUTRAL")
+
+        of_data = self.of_engine.analyze_order_flow(symbol, df)
+        obi = of_data['obi']
+        cvd_delta = of_data['cvd_delta']
+
+        price = float(latest['close'])
+        atr = float(latest['atr'])
+        adx = float(latest['adx'])
+        rsi = float(latest['rsi'])
+        rvol = float(latest['rvol'])
+        ewo = float(latest['ewo'])
+        ema_50 = float(latest['ema_50'])
+
+        dna_signal, _ = brain.check_entry_signal(latest, btc_ret=btc_ret_1h)
+        of_long_ok = (obi > -0.15) and (cvd_delta >= 0 or obi > 0.15)
+        of_short_ok = (obi < 0.15) and (cvd_delta <= 0 or obi < -0.15)
+
+        long_checks = [
+            up_prob > buy_th,
+            price > ema_50,
+            adx > cfg['min_adx'],
+            cfg['rsi_long_min'] < rsi < cfg['rsi_long_max'],
+            rvol > cfg['min_rvol'],
+            ewo > 0,
+            latest['htf_bull'] == 1,
+            of_long_ok,
+            dna_signal == 'LONG',
+            latest['efficiency_ratio'] > cfg['min_er']
+        ]
+
+        short_checks = [
+            up_prob < short_th,
+            price < ema_50,
+            adx > cfg['min_adx'],
+            cfg['rsi_short_min'] < rsi < cfg['rsi_short_max'],
+            rvol > cfg['min_rvol'],
+            ewo < 0,
+            latest['htf_bear'] == 1,
+            of_short_ok,
+            dna_signal == 'SHORT',
+            latest['efficiency_ratio'] > cfg['min_er']
+        ]
+
+        long_score = sum(long_checks)
+        short_score = sum(short_checks)
+
+        if long_score == 10:
+            signal = "BUY (LONG)"
+            sl = price - (cfg['sl_mult'] * atr)
+            tp = price + (cfg['tp_mult'] * atr)
+        elif short_score == 10:
+            signal = "SELL (SHORT)"
+            sl = price + (cfg['sl_mult'] * atr)
+            tp = price - (cfg['tp_mult'] * atr)
+        else:
+            signal = "WAIT"
+            sl = 0.0
+            tp = 0.0
+
+        return {
+            'Coin': symbol,
+            'Tier': tier_label,
+            'Live Price ($)': round(price, 4),
+            'AI Up-Prob (%)': round(up_prob, 2),
+            'Pattern (1H)': f"[{tf.upper()}] {dna_signal or 'FILTERED'}",
+            '4H Trend': htf_trend,
+            'Order Flow (OBI/CVD)': f"OBI:{obi:+.2f} | CVD:{cvd_delta:+.2f}",
+            'RSI': round(rsi, 1),
+            'RVOL': f"{rvol:.2f}x",
+            'LONG Score': f"{long_score} / 10",
+            'SHORT Score': f"{short_score} / 10",
+            'Signal': signal,
+            '_raw_price': price,
+            '_atr': atr,
+            '_sl': sl,
+            '_tp': tp,
+            '_long_score': long_score,
+            '_short_score': short_score,
+            '_up_prob': up_prob,
+            '_adx': adx,
+            '_htf_trend': htf_trend,
+            '_obi': obi,
+            '_cvd_delta': cvd_delta,
+            '_pattern_label': f"[{tf.upper()}] {dna_signal or 'WAIT'}",
+            '_tier_cfg': cfg
+        }
+
+    def scan_all_coins(self) -> pd.DataFrame:
+        if not self.is_trained:
+            self.train_all_models()
+
         try:
-            ohlcv = self.exchange.fetch_ohlcv(symbol, timeframe=self.timeframe, limit=limit)
-            df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
-            df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
-            df['ema_20'] = df['close'].ewm(span=20, adjust=False).mean()
-            df['ema_200'] = df['close'].ewm(span=200, adjust=False).mean()
-            return df
+            btc_bars = _safe_fetch_ohlcv(self.brains['BTC/USDT'].exchange, 'BTC/USDT', '1h', limit=60)
+            btc_ret_1h = (btc_bars[-1][4] - btc_bars[-2][4]) / btc_bars[-2][4] if len(btc_bars) >= 2 else 0.0
         except Exception:
-            return None
+            btc_ret_1h = 0.0
+
+        rows = [self._scan_single_coin(s, btc_ret_1h) for s in self.symbols]
+        return pd.DataFrame(rows)

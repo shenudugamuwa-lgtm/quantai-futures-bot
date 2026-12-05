@@ -1,145 +1,193 @@
+import os
+import json
+import math
 import ccxt
+from datetime import datetime, timezone
+from dotenv import load_dotenv
 
-class BinanceExchangeExecutor:
-    def __init__(self, api_key="", secret_key="", mode="PAPER", leverage=3):
-        self.mode = mode
-        self.leverage = int(leverage)
-        self.exchange = None
-        self.connected = False
-        self.status_msg = f"Paper Futures Active ({self.leverage}x)"
+load_dotenv()
 
-        if mode in ["TESTNET", "LIVE"] and api_key and secret_key:
-            try:
-                self.exchange = ccxt.binance({
-                    'apiKey': api_key.strip(),
-                    'secret': secret_key.strip(),
-                    'enableRateLimit': True,
-                    'timeout': 30000,
-                    'options': {
-                        'defaultType': 'future',
-                        'fetchMarkets': ['linear'],
-                        'adjustForTimeDifference': True
-                    }
-                })
-                if mode == "TESTNET":
-                 if hasattr(self.exchange, 'enable_demo_trading'):
-                     self.exchange.enable_demo_trading(True)
-                 else:
-                     self.exchange.urls['api']['fapiPublic'] = 'https://demo-fapi.binance.com/fapi/v1'
-                     self.exchange.urls['api']['fapiPrivate'] = 'https://demo-fapi.binance.com/fapi/v1'
-                     self.exchange.urls['api']['fapiPrivateV2'] = 'https://demo-fapi.binance.com/fapi/v2'
 
-                self.exchange.load_markets()
-                bal = self.exchange.fetch_balance()
-                usdt_free = float(bal.get('USDT', {}).get('free', 0.0))
-                self.connected = True
-                self.status_msg = f"Futures Connected ({mode} | {self.leverage}x) | Free USDT: ${usdt_free:,.2f}"
-            except Exception as e:
-                self.connected = False
-                self.status_msg = f"Futures API Error: {str(e)[:45]}"
+class BinanceFuturesExecutor:
+    def __init__(self, testnet: bool = True, default_leverage: int = 4, max_daily_loss_pct: float = 3.5):
+        self.testnet = testnet
+        self.default_leverage = default_leverage
+        self.max_daily_loss_pct = max_daily_loss_pct
+        self.state_file = os.path.join(os.path.dirname(__file__), 'active_positions.json')
 
-    def _to_futures_symbol(self, symbol):
-        # Convert 'BTC/USDT' -> 'BTC/USDT:USDT' for CCXT USDT-M Futures
-        if ':USDT' not in symbol and symbol.endswith('/USDT'):
-            return f"{symbol}:USDT"
-        return symbol
+        api_key = os.getenv('BINANCE_TESTNET_API_KEY') if testnet else os.getenv('BINANCE_API_KEY')
+        api_secret = os.getenv('BINANCE_TESTNET_SECRET') if testnet else os.getenv('BINANCE_SECRET')
 
-    def get_usdt_balance(self, fallback_balance):
-        if self.connected and self.exchange:
-            try:
-                bal = self.exchange.fetch_balance()
-                return float(bal.get('USDT', {}).get('free', fallback_balance))
-            except Exception:
-                return fallback_balance
-        return fallback_balance
-
-    def setup_margin_and_leverage(self, f_symbol):
-        try:
-            self.exchange.set_margin_mode('isolated', f_symbol)
-        except Exception:
-            pass  # Ignore if already set to isolated
-        try:
-            self.exchange.set_leverage(self.leverage, f_symbol)
-        except Exception:
-            pass
-
-    def execute_market_order(self, symbol, side, usd_amount, current_price, stop_loss=None, take_profit=None):
-        notional_usd = usd_amount * self.leverage
-
-        if not self.connected or not self.exchange:
-            return {
-                'success': True,
-                'mode': 'PAPER_FUTURES',
-                'filled_price': current_price,
-                'qty': notional_usd / current_price,
-                'leverage': self.leverage
+        self.exchange = ccxt.binanceusdm({
+            'apiKey': api_key or '',
+            'secret': api_secret or '',
+            'enableRateLimit': True,
+            'options': {
+                'defaultType': 'future',
+                'adjustForTimeDifference': True,
             }
+        })
 
+        if self.testnet:
+            self.exchange.set_sandbox_mode(True)
+
+        self.markets_loaded = False
+        self.daily_start_balance = None
+        self.daily_date = None
+
+    def _ensure_markets(self):
+        if not self.markets_loaded:
+            self.exchange.load_markets()
+            self.markets_loaded = True
+
+    def get_usdt_balance(self) -> float:
         try:
-            f_symbol = self._to_futures_symbol(symbol)
-            self.setup_margin_and_leverage(f_symbol)
-
-            raw_qty = notional_usd / current_price
-            qty = float(self.exchange.amount_to_precision(f_symbol, raw_qty))
-
-            order_side = 'buy' if side == 'LONG' else 'sell'
-            close_side = 'sell' if side == 'LONG' else 'buy'
-
-            # 1. Execute Main Futures Market Entry
-            order = self.exchange.create_market_order(f_symbol, order_side, qty)
-            filled_price = float(order.get('average') or order.get('price') or current_price)
-
-            # 2. Place Exchange-Level Stop-Loss Order
-            if stop_loss:
-                try:
-                    sl_price = float(self.exchange.price_to_precision(f_symbol, stop_loss))
-                    self.exchange.create_order(
-                        f_symbol, 'STOP_MARKET', close_side, qty,
-                        params={'stopPrice': sl_price, 'reduceOnly': True}
-                    )
-                except Exception:
-                    pass
-
-            # 3. Place Exchange-Level Take-Profit Order
-            if take_profit:
-                try:
-                    tp_price = float(self.exchange.price_to_precision(f_symbol, take_profit))
-                    self.exchange.create_order(
-                        f_symbol, 'TAKE_PROFIT_MARKET', close_side, qty,
-                        params={'stopPrice': tp_price, 'reduceOnly': True}
-                    )
-                except Exception:
-                    pass
-
-            return {
-                'success': True,
-                'mode': f"{self.mode}_FUTURES",
-                'order_id': order.get('id'),
-                'filled_price': filled_price,
-                'qty': qty,
-                'leverage': self.leverage
-            }
+            bal = self.exchange.fetch_balance()
+            free_usdt = float(bal.get('USDT', {}).get('free', 0.0))
+            total_usdt = float(bal.get('USDT', {}).get('total', free_usdt))
+            return total_usdt if total_usdt > 0 else free_usdt
         except Exception as e:
-            return {'success': False, 'error': str(e)}
+            print(f"[EXECUTOR ERROR] Failed to fetch USDT balance: {e}")
+            return 0.0
 
-    def close_market_order(self, symbol, side, qty, current_price):
-        if not self.connected or not self.exchange:
-            return {'success': True, 'filled_price': current_price}
+    def check_daily_loss_guard(self) -> tuple[bool, float]:
+        """Prop Firm Safety: Halts new entries if daily drawdown exceeds max_daily_loss_pct (default 3.5%)."""
+        today_utc = datetime.now(timezone.utc).date()
+        current_bal = self.get_usdt_balance()
+        if current_bal <= 0:
+            return False, 0.0
+
+        if self.daily_date != today_utc or self.daily_start_balance is None:
+            self.daily_date = today_utc
+            self.daily_start_balance = current_bal
+
+        dd_pct = ((self.daily_start_balance - current_bal) / self.daily_start_balance) * 100.0
+        if dd_pct >= self.max_daily_loss_pct:
+            print(f"[RISK GUARD] Daily Loss Limit Hit (-{dd_pct:.2f}% >= -{self.max_daily_loss_pct:.2f}%). Trading paused until 00:00 UTC.")
+            return False, dd_pct
+        return True, dd_pct
+
+    def get_open_positions(self) -> dict:
+        """Returns active Binance Futures positions keyed by symbol (e.g. 'BTC/USDT')."""
+        try:
+            positions = self.exchange.fetch_positions()
+            active = {}
+            for p in positions:
+                contracts = abs(float(p.get('contracts') or 0.0))
+                if contracts > 0:
+                    sym = p['symbol'].replace(':USDT', '')
+                    active[sym] = {
+                        'side': 'LONG' if p.get('side') == 'long' else 'SHORT',
+                        'contracts': contracts,
+                        'entry_price': float(p.get('entryPrice') or 0.0),
+                        'unrealized_pnl': float(p.get('unrealizedPnl') or 0.0),
+                        'leverage': int(p.get('leverage') or self.default_leverage)
+                    }
+            return active
+        except Exception as e:
+            print(f"[EXECUTOR ERROR] Failed to fetch positions: {e}")
+            return {}
+
+    def _calculate_order_params(self, symbol: str, price: float, alloc_mult: float) -> tuple[int, float, float]:
+        """
+        Calculates safe leverage and contract quantity.
+        Automatically scales leverage ONLY if account is tiny (< $60) so Binance min notional is satisfied.
+        """
+        self._ensure_markets()
+        market = self.exchange.market(symbol)
+        min_notional = float(market.get('limits', {}).get('cost', {}).get('min') or 5.5)
+        if symbol == 'BTC/USDT' and min_notional < 100.0:
+            min_notional = 105.0  # Binance Futures BTC minimum is $100
+        else:
+            min_notional = max(min_notional * 1.15, 6.5)
+
+        balance = self.get_usdt_balance()
+        margin_usd = balance * (0.25 * alloc_mult)
+
+        leverage = self.default_leverage
+        notional_usd = margin_usd * leverage
+
+        # Small account ($20-$50) smart auto-boost up to 20x max so valid orders aren't rejected
+        if notional_usd < min_notional and margin_usd > 0:
+            needed_lev = math.ceil(min_notional / margin_usd)
+            if needed_lev <= 20:
+                leverage = needed_lev
+                notional_usd = margin_usd * leverage
+
+        raw_qty = notional_usd / price
+        qty = float(self.exchange.amount_to_precision(symbol, raw_qty))
+        final_notional = qty * price
+        return leverage, qty, final_notional
+
+    def execute_trade(self, symbol: str, side: str, price: float, sl: float, tp: float, alloc_mult: float = 1.0) -> dict:
+        """Executes Market Entry + Stop-Loss + Take-Profit on Binance USDT-M Futures."""
+        allowed, dd_pct = self.check_daily_loss_guard()
+        if not allowed:
+            return {'status': 'BLOCKED_DAILY_LOSS', 'dd_pct': dd_pct}
+
+        open_pos = self.get_open_positions()
+        if symbol in open_pos:
+            return {'status': 'SKIPPED_ALREADY_OPEN', 'symbol': symbol}
 
         try:
-            f_symbol = self._to_futures_symbol(symbol)
-            # Cancel any open SL/TP orders for this symbol first
+            self._ensure_markets()
+            leverage, qty, notional = self._calculate_order_params(symbol, price, alloc_mult)
+            if qty <= 0 or notional < 5.5:
+                return {'status': 'SKIPPED_INSUFFICIENT_BALANCE', 'symbol': symbol, 'notional': notional}
+
+            # Set isolated margin & leverage
             try:
-                self.exchange.cancel_all_orders(f_symbol)
+                self.exchange.set_margin_mode('isolated', symbol)
             except Exception:
                 pass
+            self.exchange.set_leverage(leverage, symbol)
 
-            close_side = 'sell' if side == 'LONG' else 'buy'
-            clean_qty = float(self.exchange.amount_to_precision(f_symbol, qty))
-            order = self.exchange.create_market_order(
-                f_symbol, close_side, clean_qty, params={'reduceOnly': True}
+            entry_side = 'buy' if side == 'LONG' else 'sell'
+            exit_side = 'sell' if side == 'LONG' else 'buy'
+
+            order = self.exchange.create_market_order(symbol, entry_side, qty)
+            sl_price = float(self.exchange.price_to_precision(symbol, sl))
+            tp_price = float(self.exchange.price_to_precision(symbol, tp))
+
+            # Place Stop-Loss & Take-Profit orders
+            self.exchange.create_order(
+                symbol, 'STOP_MARKET', exit_side, qty,
+                params={'stopPrice': sl_price, 'reduceOnly': True}
             )
-            filled_price = float(order.get('average') or order.get('price') or current_price)
-            return {'success': True, 'filled_price': filled_price}
+            self.exchange.create_order(
+                symbol, 'TAKE_PROFIT_MARKET', exit_side, qty,
+                params={'stopPrice': tp_price, 'reduceOnly': True}
+            )
+
+            record = {
+                'status': 'EXECUTED',
+                'time_utc': datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S'),
+                'symbol': symbol,
+                'side': side,
+                'qty': qty,
+                'leverage': leverage,
+                'notional_usd': round(notional, 2),
+                'entry_est': price,
+                'sl': sl_price,
+                'tp': tp_price,
+                'order_id': order.get('id')
+            }
+            self._save_position_state(symbol, record)
+            print(f"[TRADE EXECUTED] {symbol} {side} | Qty: {qty} | Lev: {leverage}x | Notional: ${notional:.2f} | SL: {sl_price} | TP: {tp_price}")
+            return record
+
         except Exception as e:
-            return {'success': False, 'error': str(e)}
+            print(f"[EXECUTOR ERROR] {symbol} {side} failed: {e}")
+            return {'status': 'ERROR', 'symbol': symbol, 'error': str(e)}
+
+    def _save_position_state(self, symbol: str, record: dict):
+        data = {}
+        if os.path.exists(self.state_file):
+            try:
+                with open(self.state_file, 'r') as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        data[symbol] = record
+        with open(self.state_file, 'w') as f:
+            json.dump(data, f, indent=2)
