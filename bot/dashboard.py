@@ -117,7 +117,7 @@ st.markdown(
 
     /* Signal Cards */
     .sig-card {
-        background: rgba(17, 22, 31, 0.85);
+        background: rgba(17, 22, 31, 0.88);
         border: 1px solid rgba(255, 255, 255, 0.08);
         border-radius: 14px;
         padding: 16px;
@@ -125,11 +125,11 @@ st.markdown(
     }
     .sig-long {
         border-left: 4px solid #00ffa3;
-        box-shadow: 0 4px 20px rgba(0, 255, 163, 0.07);
+        box-shadow: 0 4px 20px rgba(0, 255, 163, 0.08);
     }
     .sig-short {
         border-left: 4px solid #ff3b6b;
-        box-shadow: 0 4px 20px rgba(255, 59, 107, 0.07);
+        box-shadow: 0 4px 20px rgba(255, 59, 107, 0.08);
     }
     .sig-hold {
         border-left: 4px solid #6e7681;
@@ -219,6 +219,7 @@ free_balance = 0.0
 total_balance = 0.0
 unrealized_total = 0.0
 open_positions_list = []
+open_sl_tp_map = {}  # { "BTCUSDT": {"sl": 65000.0, "tp": 70000.0} }
 
 if api_key and api_secret:
     try:
@@ -258,6 +259,19 @@ if api_key and api_secret:
             raw_positions = active_exchange.fetch_positions()
             open_positions_list = [p for p in raw_positions if abs(float(p.get("contracts", 0) or 0)) > 0]
             unrealized_total = sum(float(p.get("unrealizedPnl", 0) or 0) for p in open_positions_list)
+
+            # Fetch Open SL / TP Conditional Orders from Binance
+            open_orders = active_exchange.fetch_open_orders()
+            for o in open_orders:
+                sym_clean = str(o.get("symbol", "")).replace("/", "").replace(":USDT", "")
+                o_type = str(o.get("type", "")).upper()
+                stop_px = float(o.get("stopPrice") or o.get("info", {}).get("stopPrice") or 0)
+                if sym_clean not in open_sl_tp_map:
+                    open_sl_tp_map[sym_clean] = {"sl": None, "tp": None}
+                if "STOP" in o_type and "PROFIT" not in o_type and stop_px > 0:
+                    open_sl_tp_map[sym_clean]["sl"] = stop_px
+                elif "TAKE_PROFIT" in o_type and stop_px > 0:
+                    open_sl_tp_map[sym_clean]["tp"] = stop_px
         except Exception:
             pass
 
@@ -267,6 +281,26 @@ if api_key and api_secret:
         st.error(f"Binance Connection Error: {e}")
 else:
     st.warning("⚠️ Enter your Binance Futures API Key & Secret in the sidebar to connect.")
+
+# Also merge SL/TP from local active_positions.json if present
+pos_file = os.path.join(os.path.dirname(__file__), "active_positions.json")
+local_active_data = {}
+if os.path.exists(pos_file):
+    try:
+        with open(pos_file, "r") as f:
+            local_active_data = json.load(f)
+        if isinstance(local_active_data, dict):
+            for k, v in local_active_data.items():
+                if isinstance(v, dict):
+                    sym_k = k.replace("/", "").replace(":USDT", "")
+                    if sym_k not in open_sl_tp_map:
+                        open_sl_tp_map[sym_k] = {"sl": None, "tp": None}
+                    if not open_sl_tp_map[sym_k]["sl"]:
+                        open_sl_tp_map[sym_k]["sl"] = v.get("sl") or v.get("stop_loss")
+                    if not open_sl_tp_map[sym_k]["tp"]:
+                        open_sl_tp_map[sym_k]["tp"] = v.get("tp") or v.get("take_profit")
+    except Exception:
+        pass
 
 # --- HERO HEADER ---
 status_badge = (
@@ -344,7 +378,7 @@ st.markdown("<br>", unsafe_allow_html=True)
 tab_scanner, tab_charts, tab_positions, tab_logs = st.tabs(
     [
         "🔍 Live AI Signal Matrix",
-        "📈 Interactive Market Chart",
+        "📈 Interactive Market Chart (SL/TP)",
         f"📊 Active Positions ({len(open_positions_list)})",
         "📜 Execution Logs",
     ]
@@ -354,7 +388,7 @@ tab_scanner, tab_charts, tab_positions, tab_logs = st.tabs(
 with tab_scanner:
     h_col1, h_col2 = st.columns([4, 1])
     with h_col1:
-        st.subheader("Multi-Coin Hybrid AI Predictions")
+        st.subheader("Multi-Coin Hybrid AI Predictions & SL/TP Levels")
     with h_col2:
         manual_scan = st.button("🔄 Scan Markets Now", type="primary", use_container_width=True)
 
@@ -363,17 +397,51 @@ with tab_scanner:
             try:
                 scanner = MultiCoinScanner()
                 df_signals = scanner.scan_all_coins()
-                display_cols = [c for c in df_signals.columns if not str(c).startswith("_")]
 
-                # Render Attractive Signal Cards
+                # Add Est. SL and Est. TP columns if not already in df_signals
                 if not df_signals.empty:
+                    est_sl_list = []
+                    est_tp_list = []
+                    for _, r in df_signals.iterrows():
+                        px = float(r.get("Live Price ($)", r.get("Price", 0)) or 0)
+                        sig = str(r.get("Signal", "WAIT")).upper()
+                        # Check hidden SL/TP keys if scanner returned them
+                        raw_sl = r.get("_sl") or r.get("Stop Loss ($)") or r.get("SL")
+                        raw_tp = r.get("_tp") or r.get("Take Profit ($)") or r.get("TP")
+                        if raw_sl and raw_tp:
+                            est_sl_list.append(round(float(raw_sl), 4))
+                            est_tp_list.append(round(float(raw_tp), 4))
+                        elif px > 0:
+                            if "SHORT" in sig or "SELL" in sig:
+                                est_sl_list.append(round(px * 1.015, 4))
+                                est_tp_list.append(round(px * 0.970, 4))
+                            else:
+                                # Default Long setup reference levels (1.5% SL / 3.0% TP -> 1:2 RR)
+                                est_sl_list.append(round(px * 0.985, 4))
+                                est_tp_list.append(round(px * 1.030, 4))
+                        else:
+                            est_sl_list.append("—")
+                            est_tp_list.append("—")
+
+                    if "Stop Loss ($)" not in df_signals.columns:
+                        df_signals["Est. SL ($)"] = est_sl_list
+                    if "Take Profit ($)" not in df_signals.columns:
+                        df_signals["Est. TP ($)"] = est_tp_list
+
+                    # Render Attractive Signal Cards with exact columns
                     card_cols = st.columns(len(df_signals))
-                    for idx, (_, row) in enumerate(df_signals.iterrows()):
-                        coin_name = str(row.get("Coin", row.get("Symbol", f"Asset {idx+1}")))
-                        sig_val = str(row.get("Signal", row.get("Action", "HOLD"))).upper()
-                        price_val = row.get("Price", row.get("Close", "—"))
-                        conf_val = row.get("Confidence", row.get("Probability", "—"))
-                        tf_val = row.get("Timeframe", row.get("TF", ""))
+                    default_names = ["BTC/USDT", "BNB/USDT", "ETH/USDT", "SUI/USDT"]
+                    for idx, (row_idx, row) in enumerate(df_signals.iterrows()):
+                        coin_name = str(
+                            row.get("Coin")
+                            or row.get("Symbol")
+                            or (row_idx if isinstance(row_idx, str) else default_names[idx % len(default_names)])
+                        )
+                        sig_val = str(row.get("Signal", "WAIT")).upper()
+                        price_val = row.get("Live Price ($)", row.get("Price", "—"))
+                        prob_val = row.get("AI Up-Prob (%)", row.get("Confidence", "—"))
+                        sl_val = row.get("Stop Loss ($)", row.get("Est. SL ($)", "—"))
+                        tp_val = row.get("Take Profit ($)", row.get("Est. TP ($)", "—"))
 
                         if "LONG" in sig_val or "BUY" in sig_val:
                             card_cls, badge_cls = "sig-long", "badge-long"
@@ -387,20 +455,27 @@ with tab_scanner:
                                 f"""
                                 <div class="sig-card {card_cls}">
                                     <div style="display:flex; justify-content:space-between; align-items:center;">
-                                        <span style="font-weight:800; font-size:1.05rem;">{coin_name} <small style="color:#8b949e;">{tf_val}</small></span>
+                                        <span style="font-weight:800; font-size:1.02rem;">{coin_name}</span>
                                         <span class="{badge_cls}">{sig_val}</span>
                                     </div>
-                                    <div style="font-family:'JetBrains Mono',monospace; font-size:1.25rem; font-weight:700; margin:10px 0 4px 0;">
-                                        {price_val}
+                                    <div style="font-family:'JetBrains Mono',monospace; font-size:1.25rem; font-weight:700; margin:8px 0 4px 0;">
+                                        ${price_val}
                                     </div>
-                                    <div style="color:#8b949e; font-size:0.8rem;">AI Confidence: <strong style="color:#e6edf3;">{conf_val}</strong></div>
+                                    <div style="color:#8b949e; font-size:0.78rem; margin-bottom:6px;">
+                                        AI Up-Prob: <strong style="color:#e6edf3;">{prob_val}%</strong>
+                                    </div>
+                                    <div style="display:flex; justify-content:space-between; font-family:'JetBrains Mono',monospace; font-size:0.75rem; border-top:1px solid rgba(255,255,255,0.06); padding-top:6px;">
+                                        <span style="color:#ff3b6b;">SL: ${sl_val}</span>
+                                        <span style="color:#00ffa3;">TP: ${tp_val}</span>
+                                    </div>
                                 </div>
                                 """,
                                 unsafe_allow_html=True,
                             )
 
+                display_cols = [c for c in df_signals.columns if not str(c).startswith("_")]
                 st.markdown("#### Detailed Telemetry Table")
-                st.dataframe(df_signals[display_cols], use_container_width=True, hide_index=True)
+                st.dataframe(df_signals[display_cols], use_container_width=True)
                 st.caption(
                     f"🕒 Last Scan: {time.strftime('%Y-%m-%d %H:%M:%S')} | Auto-Refresh: {'ON (' + str(refresh_sec) + 's)' if auto_refresh else 'OFF'}"
                 )
@@ -455,7 +530,7 @@ with tab_charts:
                 )
             )
 
-            # Plot Entry Price Line if position is open for this coin
+            # Plot Entry, SL, and TP Horizontal Lines if position is active
             clean_selected = selected_pair.replace("/", "")
             for pos in open_positions_list:
                 pos_sym = str(pos.get("symbol", "")).replace("/", "").replace(":USDT", "")
@@ -466,9 +541,27 @@ with tab_charts:
                             y=entry_px,
                             line_dash="dash",
                             line_color="#a855f7",
-                            annotation_text=f"Active Entry: ${entry_px:,.4f}",
+                            annotation_text=f"Entry: ${entry_px:,.4f}",
                             annotation_position="top left",
                         )
+
+            sl_tp_info = open_sl_tp_map.get(clean_selected, {})
+            if sl_tp_info.get("sl"):
+                fig.add_hline(
+                    y=float(sl_tp_info["sl"]),
+                    line_dash="dot",
+                    line_color="#ff3b6b",
+                    annotation_text=f"Stop Loss: ${float(sl_tp_info['sl']):,.4f}",
+                    annotation_position="bottom left",
+                )
+            if sl_tp_info.get("tp"):
+                fig.add_hline(
+                    y=float(sl_tp_info["tp"]),
+                    line_dash="dot",
+                    line_color="#00ffa3",
+                    annotation_text=f"Take Profit: ${float(sl_tp_info['tp']):,.4f}",
+                    annotation_position="top right",
+                )
 
             fig.update_layout(
                 template="plotly_dark",
@@ -487,40 +580,36 @@ with tab_charts:
 
 # TAB 3: ACTIVE POSITIONS
 with tab_positions:
-    st.subheader("Live Exchange Positions")
+    st.subheader("Live Exchange Positions (with SL / TP)")
     if open_positions_list:
-        pos_df = pd.DataFrame(
-            [
+        rows_pos = []
+        for p in open_positions_list:
+            sym_raw = str(p.get("symbol", ""))
+            sym_clean = sym_raw.replace("/", "").replace(":USDT", "")
+            sl_val = open_sl_tp_map.get(sym_clean, {}).get("sl")
+            tp_val = open_sl_tp_map.get(sym_clean, {}).get("tp")
+            rows_pos.append(
                 {
-                    "Symbol": p.get("symbol"),
+                    "Symbol": sym_raw,
                     "Direction": str(p.get("side", "")).upper(),
                     "Contracts": p.get("contracts"),
                     "Entry Price": f"${float(p.get('entryPrice', 0) or 0):,.4f}",
                     "Mark Price": f"${float(p.get('markPrice', 0) or 0):,.4f}",
+                    "Stop Loss (SL)": f"${float(sl_val):,.4f}" if sl_val else "Not Set",
+                    "Take Profit (TP)": f"${float(tp_val):,.4f}" if tp_val else "Not Set",
                     "Unrealized PnL (USDT)": round(float(p.get("unrealizedPnl", 0) or 0), 4),
                 }
-                for p in open_positions_list
-            ]
-        )
-        st.dataframe(pos_df, use_container_width=True, hide_index=True)
+            )
+        st.dataframe(pd.DataFrame(rows_pos), use_container_width=True, hide_index=True)
     else:
         st.info("No open positions currently on Binance Futures.")
 
     st.divider()
     st.subheader("Bot State Memory (active_positions.json)")
-    pos_file = os.path.join(os.path.dirname(__file__), "active_positions.json")
-    if os.path.exists(pos_file):
-        try:
-            with open(pos_file, "r") as f:
-                active_data = json.load(f)
-            if active_data:
-                st.json(active_data)
-            else:
-                st.caption("active_positions.json is currently empty.")
-        except Exception as e:
-            st.error(f"Error reading active_positions.json: {e}")
+    if local_active_data:
+        st.json(local_active_data)
     else:
-        st.caption("No active_positions.json file found yet.")
+        st.caption("active_positions.json is currently empty.")
 
 # TAB 4: TRADE LOGS
 with tab_logs:
