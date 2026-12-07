@@ -36,7 +36,10 @@ class BinanceFuturesExecutor:
                 or os.getenv('BINANCE_SECRET')
             )
 
-        self.exchange = ccxt.binanceusdm({
+        proxy_url = os.getenv('PROXY_URL', '').strip()
+        proxies = {'http': proxy_url, 'https': proxy_url} if proxy_url else None
+
+        exchange_config = {
             'apiKey': (api_key or '').strip(),
             'secret': (api_secret or '').strip(),
             'enableRateLimit': True,
@@ -44,7 +47,11 @@ class BinanceFuturesExecutor:
                 'defaultType': 'future',
                 'adjustForTimeDifference': True,
             }
-        })
+        }
+        if proxies:
+            exchange_config['proxies'] = proxies
+
+        self.exchange = ccxt.binanceusdm(exchange_config)
 
         if self.testnet:
             if hasattr(self.exchange, 'enable_demo_trading'):
@@ -126,7 +133,7 @@ class BinanceFuturesExecutor:
         market = self.exchange.market(symbol)
         min_notional = float(market.get('limits', {}).get('cost', {}).get('min') or 5.5)
         if symbol == 'BTC/USDT' and min_notional < 100.0:
-            min_notional = 105.0  # Binance Futures BTC minimum is $100
+            min_notional = 105.0
         else:
             min_notional = max(min_notional * 1.15, 6.5)
 
@@ -136,7 +143,6 @@ class BinanceFuturesExecutor:
         leverage = self.default_leverage
         notional_usd = margin_usd * leverage
 
-        # Small account ($20-$50) smart auto-boost up to 20x max so valid orders aren't rejected
         if notional_usd < min_notional and margin_usd > 0:
             needed_lev = math.ceil(min_notional / margin_usd)
             if needed_lev <= 20:
@@ -164,7 +170,6 @@ class BinanceFuturesExecutor:
             if qty <= 0 or notional < 5.5:
                 return {'status': 'SKIPPED_INSUFFICIENT_BALANCE', 'symbol': symbol, 'notional': notional}
 
-            # Set isolated margin & leverage
             try:
                 self.exchange.set_margin_mode('isolated', symbol)
             except Exception:
@@ -178,7 +183,6 @@ class BinanceFuturesExecutor:
             sl_price = float(self.exchange.price_to_precision(symbol, sl))
             tp_price = float(self.exchange.price_to_precision(symbol, tp))
 
-            # Place Stop-Loss & Take-Profit orders
             self.exchange.create_order(
                 symbol, 'STOP_MARKET', exit_side, qty,
                 params={'stopPrice': sl_price, 'reduceOnly': True}

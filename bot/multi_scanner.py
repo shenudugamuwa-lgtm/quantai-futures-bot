@@ -4,22 +4,31 @@ import ccxt
 import joblib
 import pandas as pd
 import numpy as np
+from dotenv import load_dotenv
 from concurrent.futures import ThreadPoolExecutor
 from brains.btc_brain import BTCBrain
 from brains.bnb_brain import BNBBrain
 from brains.alt_brains import ETHBrain, SUIBrain
 from order_flow import OrderFlowEngine
 
+load_dotenv(os.path.join(os.path.dirname(__file__), '.env'), override=True)
+load_dotenv(override=True)
+
 # Hybrid Daily-Active Portfolio: BTC/BNB on 1H + ETH/SUI on 15M
 PROVEN_COINS = ['BTC/USDT', 'BNB/USDT', 'ETH/USDT', 'SUI/USDT']
 DEFAULT_COINS = PROVEN_COINS
 
-# Dedicated public market-data client (no auth/testnet restrictions)
-_PUBLIC_FEED = ccxt.binance({
+# Dedicated public market-data client with optional Non-US Proxy support
+_proxy = os.getenv("PROXY_URL", "").strip()
+_feed_cfg = {
     'enableRateLimit': True,
     'timeout': 15000,
     'options': {'defaultType': 'future'}
-})
+}
+if _proxy:
+    _feed_cfg['proxies'] = {'http': _proxy, 'https': _proxy}
+
+_PUBLIC_FEED = ccxt.binance(_feed_cfg)
 
 
 def _safe_fetch_ohlcv(exchange, symbol, timeframe, limit=400, retries=3):

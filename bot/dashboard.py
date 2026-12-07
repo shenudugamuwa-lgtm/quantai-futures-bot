@@ -19,7 +19,6 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# Custom dark terminal styling
 st.markdown(
     """
     <style>
@@ -59,6 +58,13 @@ default_secret = (
 
 api_key = st.sidebar.text_input("Futures API Key", value=default_key, type="password").strip()
 api_secret = st.sidebar.text_input("Futures Secret Key", value=default_secret, type="password").strip()
+
+proxy_url = st.sidebar.text_input(
+    "Non-US Proxy URL (Optional)",
+    value=os.getenv("PROXY_URL", "").strip(),
+    type="password",
+    help="Required only when hosted on US cloud servers (Streamlit Cloud / Hugging Face) to bypass Binance Error 451.",
+).strip()
 
 st.sidebar.caption("Get free Futures Demo/Testnet keys at testnet.binancefuture.com")
 st.sidebar.divider()
@@ -102,12 +108,17 @@ total_balance = 0.0
 
 if api_key and api_secret:
     try:
-        active_exchange = ccxt.binanceusdm({
+        proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+        exchange_config = {
             "apiKey": api_key,
             "secret": api_secret,
             "enableRateLimit": True,
             "options": {"defaultType": "future"},
-        })
+        }
+        if proxies:
+            exchange_config["proxies"] = proxies
+
+        active_exchange = ccxt.binanceusdm(exchange_config)
 
         if is_testnet:
             if hasattr(active_exchange, "enable_demo_trading"):
@@ -123,7 +134,6 @@ if api_key and api_secret:
         free_balance = float(usdt_info.get("free", 0.0) or 0.0)
         total_balance = float(usdt_info.get("total", 0.0) or 0.0)
 
-        # Fallback check inside raw info assets
         if total_balance == 0.0 and "info" in bal_data and "assets" in bal_data["info"]:
             for asset in bal_data["info"]["assets"]:
                 if asset.get("asset") == "USDT":
@@ -166,14 +176,15 @@ with tab_scanner:
     with header_col1:
         st.subheader("Multi-Coin Hybrid AI Signal Scanner")
     with header_col2:
-        manual_scan = st.button("🔄 Scan Now", type="primary", use_container_width=True)
+        manual_scan = st.button("🔄 Scan Now", type="primary", width="stretch")
 
     if auto_refresh or manual_scan:
         with st.spinner("Scanning BTC (1H), BNB (1H), ETH (15M), SUI (15M)..."):
             try:
                 scanner = MultiCoinScanner()
                 df_signals = scanner.scan_all_coins()
-                st.dataframe(df_signals, use_container_width=True)
+                display_cols = [c for c in df_signals.columns if not str(c).startswith("_")]
+                st.dataframe(df_signals[display_cols], width="stretch")
                 st.caption(f"Last updated: {time.strftime('%Y-%m-%d %H:%M:%S')} | Auto-Refresh: {'ON (' + str(refresh_sec) + 's)' if auto_refresh else 'OFF'}")
             except Exception as e:
                 st.error(f"Scanner Error: {e}")
@@ -215,7 +226,7 @@ with tab_positions:
                         for p in open_pos
                     ]
                 )
-                st.dataframe(pos_df, use_container_width=True)
+                st.dataframe(pos_df, width="stretch")
             else:
                 st.info("No open positions currently on Binance Futures.")
         except Exception as e:
@@ -228,7 +239,7 @@ with tab_logs:
     if os.path.exists(log_file):
         try:
             df_logs = pd.read_csv(log_file)
-            st.dataframe(df_logs.tail(50), use_container_width=True)
+            st.dataframe(df_logs.tail(50), width="stretch")
         except Exception as e:
             st.error(f"Error reading trade_logs.csv: {e}")
     else:
