@@ -107,7 +107,7 @@ class MultiCoinScanner:
 
         fetch_limit = 500 if tf == '15m' else 300
         bars = _safe_fetch_ohlcv(brain.exchange, symbol, tf, limit=fetch_limit)
-        if not bars:
+        if not bars or len(bars) < 60:
             return {
                 'Coin': symbol, 'Tier': tier_label, 'Live Price ($)': 0.0,
                 'AI Up-Prob (%)': 0.0, 'Pattern (1H)': '⏳ Retrying...',
@@ -134,9 +134,13 @@ class MultiCoinScanner:
         df['htf_bull'] = df['htf_bull'].fillna(0)
         df['htf_bear'] = df['htf_bear'].fillna(0)
 
-        latest = df.iloc[-1].copy()
+        # Evaluate the most recently CLOSED candle (-2) so RVOL and indicators are 100% complete
+        closed_df = df.iloc[:-1].copy()
+        latest = closed_df.iloc[-1].copy()
+        live_price = float(df.iloc[-1]['close'])
+
         feature_cols = brain.get_feature_columns()
-        X_live = df[feature_cols].iloc[-1:]
+        X_live = closed_df[feature_cols].iloc[-1:]
 
         up_prob = float(self.models[symbol].predict_proba(X_live)[0][1] * 100)
         buy_th, short_th = self.thresholds[symbol]
@@ -146,7 +150,7 @@ class MultiCoinScanner:
 
         htf_trend = "BULLISH" if latest['htf_bull'] == 1 else ("BEARISH" if latest['htf_bear'] == 1 else "NEUTRAL")
 
-        of_data = self.of_engine.analyze_order_flow(symbol, df)
+        of_data = self.of_engine.analyze_order_flow(symbol, closed_df)
         obi = of_data['obi']
         cvd_delta = of_data['cvd_delta']
 
@@ -159,8 +163,8 @@ class MultiCoinScanner:
         ema_50 = float(latest['ema_50'])
 
         dna_signal, _ = brain.check_entry_signal(latest, btc_ret=btc_ret_1h)
-        of_long_ok = (obi > -0.15) and (cvd_delta >= 0 or obi > 0.15)
-        of_short_ok = (obi < 0.15) and (cvd_delta <= 0 or obi < -0.15)
+        of_long_ok = (obi > -0.20) and (cvd_delta >= -0.05 or obi > 0.10)
+        of_short_ok = (obi < 0.20) and (cvd_delta <= 0.05 or obi < -0.10)
 
         long_checks = [
             up_prob > buy_th,
@@ -191,14 +195,15 @@ class MultiCoinScanner:
         long_score = sum(long_checks)
         short_score = sum(short_checks)
 
-        if long_score == 10:
+        # Require full Brain DNA alignment + >= 9/10 confirmation score
+        if dna_signal == 'LONG' and long_score >= 9:
             signal = "BUY (LONG)"
-            sl = price - (cfg['sl_mult'] * atr)
-            tp = price + (cfg['tp_mult'] * atr)
-        elif short_score == 10:
+            sl = live_price - (cfg['sl_mult'] * atr)
+            tp = live_price + (cfg['tp_mult'] * atr)
+        elif dna_signal == 'SHORT' and short_score >= 9:
             signal = "SELL (SHORT)"
-            sl = price + (cfg['sl_mult'] * atr)
-            tp = price - (cfg['tp_mult'] * atr)
+            sl = live_price + (cfg['sl_mult'] * atr)
+            tp = live_price - (cfg['tp_mult'] * atr)
         else:
             signal = "WAIT"
             sl = 0.0
@@ -207,7 +212,7 @@ class MultiCoinScanner:
         return {
             'Coin': symbol,
             'Tier': tier_label,
-            'Live Price ($)': round(price, 4),
+            'Live Price ($)': round(live_price, 4),
             'AI Up-Prob (%)': round(up_prob, 2),
             'Pattern (1H)': f"[{tf.upper()}] {dna_signal or 'FILTERED'}",
             '4H Trend': htf_trend,
@@ -217,7 +222,7 @@ class MultiCoinScanner:
             'LONG Score': f"{long_score} / 10",
             'SHORT Score': f"{short_score} / 10",
             'Signal': signal,
-            '_raw_price': price,
+            '_raw_price': live_price,
             '_atr': atr,
             '_sl': sl,
             '_tp': tp,
@@ -238,7 +243,8 @@ class MultiCoinScanner:
 
         try:
             btc_bars = _safe_fetch_ohlcv(self.brains['BTC/USDT'].exchange, 'BTC/USDT', '1h', limit=60)
-            btc_ret_1h = (btc_bars[-1][4] - btc_bars[-2][4]) / btc_bars[-2][4] if len(btc_bars) >= 2 else 0.0
+            # Use closed 1H candle return (-2 vs -3)
+            btc_ret_1h = (btc_bars[-2][4] - btc_bars[-3][4]) / btc_bars[-3][4] if len(btc_bars) >= 3 else 0.0
         except Exception:
             btc_ret_1h = 0.0
 
