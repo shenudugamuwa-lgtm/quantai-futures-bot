@@ -1,4 +1,18 @@
 {
   "balance": 10000.0,
-  "active_positions": {}
+  "active_positions": {},
+  "BNB/USDT": {
+    "status": "EXECUTED",
+    "time_utc": "2026-12-20 06:24:00",
+    "symbol": "BNB/USDT",
+    "futures_symbol": "BNB/USDT:USDT",
+    "side": "LONG",
+    "qty": 11.09,
+    "leverage": 4,
+    "notional_usd": 5012.68,
+    "entry_est": 452.0,
+    "sl": 446.33,
+    "tp": 459.66,
+    "order_id": "2703551830"
+  }
 }
