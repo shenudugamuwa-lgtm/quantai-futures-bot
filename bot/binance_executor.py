@@ -70,6 +70,17 @@ class BinanceFuturesExecutor:
             self.exchange.load_markets()
             self.markets_loaded = True
 
+    def _resolve_symbol(self, symbol: str) -> str:
+        """Converts spot-style 'BNB/USDT' to Binance USD-M Futures unified symbol 'BNB/USDT:USDT'."""
+        self._ensure_markets()
+        if symbol in self.exchange.markets:
+            return symbol
+        if ':USDT' not in symbol and symbol.endswith('/USDT'):
+            futures_sym = f"{symbol}:USDT"
+            if futures_sym in self.exchange.markets:
+                return futures_sym
+        return symbol
+
     def get_usdt_balance(self) -> float:
         try:
             bal = self.exchange.fetch_balance()
@@ -129,8 +140,8 @@ class BinanceFuturesExecutor:
         Calculates safe leverage and contract quantity.
         Automatically scales leverage ONLY if account is tiny (< $60) so Binance min notional is satisfied.
         """
-        self._ensure_markets()
-        market = self.exchange.market(symbol)
+        f_sym = self._resolve_symbol(symbol)
+        market = self.exchange.market(f_sym)
         min_notional = float(market.get('limits', {}).get('cost', {}).get('min') or 5.5)
         if symbol == 'BTC/USDT' and min_notional < 100.0:
             min_notional = 105.0
@@ -150,7 +161,7 @@ class BinanceFuturesExecutor:
                 notional_usd = margin_usd * leverage
 
         raw_qty = notional_usd / price
-        qty = float(self.exchange.amount_to_precision(symbol, raw_qty))
+        qty = float(self.exchange.amount_to_precision(f_sym, raw_qty))
         final_notional = qty * price
         return leverage, qty, final_notional
 
@@ -165,30 +176,30 @@ class BinanceFuturesExecutor:
             return {'status': 'SKIPPED_ALREADY_OPEN', 'symbol': symbol}
 
         try:
-            self._ensure_markets()
+            f_sym = self._resolve_symbol(symbol)
             leverage, qty, notional = self._calculate_order_params(symbol, price, alloc_mult)
             if qty <= 0 or notional < 5.5:
                 return {'status': 'SKIPPED_INSUFFICIENT_BALANCE', 'symbol': symbol, 'notional': notional}
 
             try:
-                self.exchange.set_margin_mode('isolated', symbol)
+                self.exchange.set_margin_mode('isolated', f_sym)
             except Exception:
                 pass
-            self.exchange.set_leverage(leverage, symbol)
+            self.exchange.set_leverage(leverage, f_sym)
 
             entry_side = 'buy' if side == 'LONG' else 'sell'
             exit_side = 'sell' if side == 'LONG' else 'buy'
 
-            order = self.exchange.create_market_order(symbol, entry_side, qty)
-            sl_price = float(self.exchange.price_to_precision(symbol, sl))
-            tp_price = float(self.exchange.price_to_precision(symbol, tp))
+            order = self.exchange.create_market_order(f_sym, entry_side, qty)
+            sl_price = float(self.exchange.price_to_precision(f_sym, sl))
+            tp_price = float(self.exchange.price_to_precision(f_sym, tp))
 
             self.exchange.create_order(
-                symbol, 'STOP_MARKET', exit_side, qty,
+                f_sym, 'STOP_MARKET', exit_side, qty,
                 params={'stopPrice': sl_price, 'reduceOnly': True}
             )
             self.exchange.create_order(
-                symbol, 'TAKE_PROFIT_MARKET', exit_side, qty,
+                f_sym, 'TAKE_PROFIT_MARKET', exit_side, qty,
                 params={'stopPrice': tp_price, 'reduceOnly': True}
             )
 
@@ -196,6 +207,7 @@ class BinanceFuturesExecutor:
                 'status': 'EXECUTED',
                 'time_utc': datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S'),
                 'symbol': symbol,
+                'futures_symbol': f_sym,
                 'side': side,
                 'qty': qty,
                 'leverage': leverage,
@@ -206,7 +218,7 @@ class BinanceFuturesExecutor:
                 'order_id': order.get('id')
             }
             self._save_position_state(symbol, record)
-            print(f"[TRADE EXECUTED] {symbol} {side} | Qty: {qty} | Lev: {leverage}x | Notional: ${notional:.2f} | SL: {sl_price} | TP: {tp_price}")
+            print(f"[TRADE EXECUTED] {symbol} ({f_sym}) {side} | Qty: {qty} | Lev: {leverage}x | Notional: ${notional:.2f} | SL: {sl_price} | TP: {tp_price}")
             return record
 
         except Exception as e:
