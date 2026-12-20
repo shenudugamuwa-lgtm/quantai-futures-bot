@@ -7,18 +7,18 @@ class BNBBrain(BaseCoinBrain):
     def __init__(self, timeframe: str = '1h'):
         super().__init__(symbol='BNB/USDT', timeframe=timeframe)
 
-        # BNB-Specific 82%+ Sniper DNA Profile
+        # BNB-Specific Balanced Trend DNA Profile
         self.config.update({
             'sl_mult': 2.0,           # Wider wick protection for BNB 1h candles
             'tp_mult': 2.7,
             'be_mult': 1.20,          # Faster Break-Even lock at 1.2x ATR
             'trail_mult': 0.90,
             'alloc_mult': 1.0,
-            'min_adx': 21.0,
-            'min_rvol': 1.00,
-            'min_er': 0.21,
-            'buy_percentile': 75,     # Top 25% cleanest setups
-            'short_percentile': 25,
+            'min_adx': 17.0,
+            'min_rvol': 0.65,
+            'min_er': 0.14,
+            'buy_percentile': 65,
+            'short_percentile': 35,
             'rsi_long_min': 44,
             'rsi_long_max': 68,
             'rsi_short_min': 32,

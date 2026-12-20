@@ -5,24 +5,24 @@ from brains.base_brain import BaseCoinBrain
 class InstitutionalAltBrain(BaseCoinBrain):
     def __init__(self, symbol: str, timeframe: str = '1h'):
         super().__init__(symbol=symbol, timeframe=timeframe)
-        # Balanced Risk-to-Reward Profile (Tighter SL + Wider Profit Runner)
+        # Balanced Risk-to-Reward Profile
         self.config.update({
             'sl_mult': 1.45,
             'tp_mult': 3.20,
             'be_mult': 1.75,
             'trail_mult': 1.15,
             'alloc_mult': 0.90,
-            'min_adx': 22.0,
-            'min_rvol': 1.00,
-            'min_er': 0.22,
-            'buy_percentile': 74,
-            'short_percentile': 26,
+            'min_adx': 17.0,
+            'min_rvol': 0.70,
+            'min_er': 0.14,
+            'buy_percentile': 65,
+            'short_percentile': 35,
             'prob_margin': 0.0,
-            'rsi_long_min': 45,
+            'rsi_long_min': 44,
             'rsi_long_max': 68,
             'rsi_short_min': 32,
-            'rsi_short_max': 55,
-            'use_vwap': True,
+            'rsi_short_max': 56,
+            'use_vwap': False,
             'use_htf_ema20': True,
             'cooldown_bars': 4,
             'horizon': 10
@@ -53,10 +53,10 @@ class ETHBrain(InstitutionalAltBrain):
 class LINKBrain(InstitutionalAltBrain):
     def __init__(self, timeframe: str = '1h'):
         super().__init__(symbol='LINK/USDT', timeframe=timeframe)
-        # Stricter filter for LINK volatility
+        # Slightly stricter filter for LINK volatility
         self.config.update({
-            'min_adx': 25.0,
-            'min_er': 0.25,
+            'min_adx': 19.0,
+            'min_er': 0.16,
             'alloc_mult': 0.75
         })
 

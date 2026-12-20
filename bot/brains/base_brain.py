@@ -28,18 +28,18 @@ class BaseCoinBrain:
             'be_mult': 1.4,
             'trail_mult': 0.95,
             'alloc_mult': 1.0,
-            'min_adx': 20.0,
-            'min_rvol': 0.85,
-            'min_er': 0.20,
-            'buy_percentile': 72,
-            'short_percentile': 28,
+            'min_adx': 17.0,
+            'min_rvol': 0.65,
+            'min_er': 0.14,
+            'buy_percentile': 60,
+            'short_percentile': 40,
             'prob_margin': 0.0,
             'rsi_long_min': 44,
             'rsi_long_max': 68,
             'rsi_short_min': 32,
             'rsi_short_max': 56,
             'use_vwap': False,
-            'use_htf_ema20': True,
+            'use_htf_ema20': False,
             'cooldown_bars': 4,
             'horizon': 12
         }
@@ -207,7 +207,7 @@ class BaseCoinBrain:
 
         clean_trend = (
             (row['efficiency_ratio'] > cfg['min_er']) and
-            (row['atr_pct'] > row['atr_pct_ma'] * 0.78)
+            (row['atr_pct'] > row['atr_pct_ma'] * 0.65)
         )
         if not clean_trend:
             return None, 1.0
